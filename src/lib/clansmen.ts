@@ -50,7 +50,7 @@ export type Profile = Clansman & {
   plainName: string;
   /** The slug of their Fylki. */
   fylki?: string;
-  /** Their ranks on the Ranks page, highest first, found by role name. */
+  /** Their ranks on the Ranks page, found by role name, highest first, after the one in their nickname. */
   ranks: Rank[];
   medals: Medal[];
   /** Roles in the Other Games section. */
@@ -59,6 +59,8 @@ export type Profile = Clansman & {
   joined?: string;
   /** Their nickname, Discord name and username folded (see fold), to find them by a name written in the site panel. */
   keys: string[];
+  /** A Thegn on Discord (the role, or [Thegn] in their nickname), so their Fylki page shows them among its Thegns. */
+  thegn: boolean;
 };
 
 type Lists = { byRole: Map<string, Profile[]>; profiles: Profile[]; pictures: Map<string, Buffer> };
@@ -90,25 +92,70 @@ export type Placed = Member & { id?: string; picture?: string };
  * Finds the people of an LS on Discord: by the Discord ID set for them in the site panel, else by their name among
  * `first` (the unit's own people), then among everyone. Also says which Clansmen were found, so the member list
  * under the LS can leave them out.
+ *
+ * With `fromDiscord` (a Fylki page), the ranks on Discord decide the LS, so it follows promotions and retirements
+ * without the panel: Leadership holds the unit's people whose rank is in the Óð-Ræði or Aðal tier, Thegns those with
+ * the Thegn role or tag, Merkismaðr and Hirðmaðr those with that rank. Someone named in the panel moves to the part
+ * their rank fits, or out of the LS into the member list when it fits none (such as a Mannaforað); the panel keeps
+ * their place in the order, their picture and what follows " · " in their title, such as "Leader of Kattegat".
+ * Someone the panel names but Discord does not find stays as the panel has them.
  */
-export async function withDiscord(unit: string, ls: FylkiLeadership, first: Profile[] = []): Promise<{ ls: Record<keyof FylkiLeadership, Placed[]>; found: Set<string> }> {
+export async function withDiscord(unit: string, ls: FylkiLeadership, first: Profile[] = [], fromDiscord = false): Promise<{ ls: Record<keyof FylkiLeadership, Placed[]>; found: Set<string> }> {
   const everyone = await profiles();
-  const found = new Set<string>();
   const missing: string[] = [];
-  const place = (m: Member): Placed => {
+  const whoIs = (m: Member) => {
     const id = m.discord?.trim();
     const key = fold(m.name);
-    const who = id ? everyone.find((p) => p.id === id) : (first.find((p) => p.keys.includes(key)) ?? everyone.find((p) => p.keys.includes(key)));
-    if (!who) {
-      missing.push(m.name);
-      return m;
-    }
-    found.add(who.id);
-    return { ...m, id: who.id, picture: who.picture };
+    return id ? everyone.find((p) => p.id === id) : (first.find((p) => p.keys.includes(key)) ?? everyone.find((p) => p.keys.includes(key)));
   };
-  const placed = Object.fromEntries(Object.entries(ls).map(([role, list]) => [role, list.map(place)])) as Record<keyof FylkiLeadership, Placed[]>;
+  const parts = Object.keys(ls) as (keyof FylkiLeadership)[];
+  const placed = Object.fromEntries(parts.map((part) => [part, [] as Placed[]])) as Record<keyof FylkiLeadership, Placed[]>;
+  const found = new Set<string>();
+  const moves: string[] = [];
+  for (const part of parts) {
+    for (const m of ls[part]) {
+      const who = whoIs(m);
+      if (!who) {
+        missing.push(m.name);
+        placed[part].push(m);
+        continue;
+      }
+      if (found.has(who.id)) continue;
+      const fits = fromDiscord ? lsPartOf(who) : part;
+      if (!fits) {
+        moves.push(`${m.name} out (${who.ranks[0]?.name ?? 'no rank'})`);
+        continue;
+      }
+      if (fits !== part) moves.push(`${m.name} to ${fits}`);
+      found.add(who.id);
+      // Leadership shows the rank they hold on Discord now, keeping what the panel adds after it.
+      const extra = m.title?.split(' · ').slice(1).join(' · ');
+      const title = fromDiscord && fits === 'leaders' && who.ranks[0] ? [who.ranks[0].name, extra].filter(Boolean).join(' · ') : fits === part ? m.title : undefined;
+      placed[fits].push({ ...m, title, id: who.id, picture: who.picture });
+    }
+  }
+  if (fromDiscord) {
+    const added = first.filter((p) => !found.has(p.id) && lsPartOf(p)).sort((a, b) => rankIndex(a) - rankIndex(b));
+    for (const p of added) {
+      const part = lsPartOf(p)!;
+      found.add(p.id);
+      placed[part].push({ name: p.plainName, title: part === 'leaders' ? p.ranks[0]?.name : undefined, id: p.id, picture: p.picture });
+      moves.push(`${p.plainName} added to ${part}`);
+    }
+  }
   if (everyone.length && found.size + missing.length) console.log(`[discord] ${unit} LS: ${found.size} found on Discord${missing.length ? `, not found: ${missing.join(', ')}` : ''}`);
+  if (moves.length) console.log(`[discord] ${unit} LS by Discord ranks: ${moves.join(', ')}`);
   return { ls: placed, found };
+}
+
+const rankIndex = (p: Profile) => (p.ranks[0] ? RANKS.indexOf(p.ranks[0]) : RANKS.length);
+
+/** The part of a Fylki's LS that someone's ranks on Discord put them in, or none. */
+function lsPartOf(p: Profile): keyof FylkiLeadership | undefined {
+  if (p.ranks[0] && LEADING.includes(p.ranks[0])) return 'leaders';
+  if (p.thegn) return 'thegns';
+  if (p.ranks.some((r) => fold(r.name) === 'merkismadr')) return 'merkismadr';
+  if (p.ranks.some((r) => fold(r.name) === 'hirdmadr')) return 'hirdmenn';
 }
 
 /** People sorted into the tiers of the Ranks page by their highest rank, highest tier first; empty tiers are left out. */
@@ -160,8 +207,11 @@ async function read(token?: string): Promise<Lists | null> {
       listed.map((m): [string, Profile] => {
         const own = ordered.filter((r) => m.roles.includes(r.id));
         const tag = nameOf(m).match(/\[([^\]]+)\]/)?.[1];
-        const ranks = [...new Set(own.map((r) => rankOf.get(r.id)).filter((r): r is Rank => Boolean(r)))];
-        if (!ranks.length && tag && rankNamed(tag)) ranks.push(rankNamed(tag)!);
+        const roleRanks = [...new Set(own.map((r) => rankOf.get(r.id)).filter((r): r is Rank => Boolean(r)))].sort((a, b) => RANKS.indexOf(a) - RANKS.indexOf(b));
+        // The rank in their nickname is the one the clan sees, so it comes first even when an older, higher rank role
+        // is still on them (a Lǫgmaðr who retired to Mannaforað).
+        const tagRank = tag ? rankNamed(tag) : undefined;
+        const ranks = tagRank ? [tagRank, ...roleRanks.filter((r) => r !== tagRank)] : roleRanks;
         return [
           m.user.id,
           {
@@ -170,13 +220,14 @@ async function read(token?: string): Promise<Lists | null> {
             picture: pictureOf.get(`members/${m.user.id}`),
             plainName: plainName(nameOf(m)),
             fylki: fylki.find((f) => f.discordRole && m.roles.includes(f.discordRole))?.slug,
-            ranks: ranks.sort((a, b) => RANKS.indexOf(a) - RANKS.indexOf(b)),
+            ranks,
             medals: own
               .filter((r) => sections.medals.has(r.id))
               .map((r) => ({ name: r.name, icon: pictureOf.get(`medals/${r.id}`), emoji: r.unicode_emoji ?? undefined, color: r.color ? `#${r.color.toString(16).padStart(6, '0')}` : undefined })),
             games: own.filter((r) => sections.games.has(r.id)).map((r) => r.name),
             joined: m.joined_at ?? undefined,
             keys: [...new Set([plainName(nameOf(m)), m.user.global_name, m.user.username].map((n) => fold(n ?? '')).filter(Boolean))],
+            thegn: isThegn(tag) || own.some((r) => isThegn(r.name)),
           },
         ];
       }),
@@ -184,7 +235,7 @@ async function read(token?: string): Promise<Lists | null> {
     const profileList = [...profileOf.values()].sort(byName);
     // A rank tag in a nickname that the Ranks page does not know, e.g. a new rank or a different spelling, would leave
     // its holders Unranked.
-    const strays = [...new Set(listed.map((m) => nameOf(m).match(/\[([^\]]+)\]/)?.[1]?.trim()).filter((t): t is string => !!t && !rankNamed(t)))];
+    const strays = [...new Set(listed.map((m) => nameOf(m).match(/\[([^\]]+)\]/)?.[1]?.trim()).filter((t): t is string => !!t && !rankNamed(t) && !isThegn(t)))];
     if (strays.length) console.log(`[discord] nickname tags not on the Ranks page: ${strays.join(', ')}`);
 
     const byRole = new Map<string, Profile[]>();
@@ -245,6 +296,8 @@ function roleSections(roles: GuildRole[]): Record<keyof typeof PROFILE_SECTIONS,
 const SHIELDWALL: Rank[] = [...shieldwall.flatMap((row) => [row.infantry, row.archers, row.civilians]), ...folk];
 /** Every rank on the Ranks page, highest first. */
 const RANKS: Rank[] = [...tiers.flatMap((t) => t.ranks), ...SHIELDWALL];
+/** The ranks of a Fylki's Leadership: the two highest tiers of the Ranks page (Óð-Ræði and Aðal). */
+const LEADING: Rank[] = tiers.slice(0, 2).flatMap((t) => t.ranks);
 /** Names compared without accents, marks, spaces and case, so the role "Lǫgmaðr" is the rank "Lögmaðr" and "✦𝑪𝒖𝒓𝒖𝒏𝒊𝒓✦" is Curunir. */
 // Letters such as ð and ø have no accent to strip, so they are spelled out: Discord's Fróðiskyti and Vörðr are the
 // Ranks page's Frodiskyti and Vördr.
@@ -257,6 +310,8 @@ const fold = (s: string) =>
     .replace(/[ðþøæœß]/g, (c) => SPELLED[c])
     .replace(/[^\p{L}\p{N}]+/gu, '');
 const rankNamed = (name: string) => RANKS.find((r) => fold(r.name) === fold(name));
+/** Thegn is an office in a Fylki's LS rather than a rank: the role or nickname tag "Thegn" (or "Þegn"). */
+const isThegn = (name?: string) => ['thegn', 'thegns'].includes(fold(name ?? ''));
 
 const nameOf = (m: GuildMember) => m.nick || m.user.global_name || m.user.username;
 
