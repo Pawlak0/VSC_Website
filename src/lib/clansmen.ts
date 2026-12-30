@@ -97,7 +97,7 @@ export type Placed = Member & { id?: string; picture?: string };
  * without the panel: Leadership holds the unit's people whose rank is in the Óð-Ræði or Aðal tier, Thegns those with
  * the Thegn role or tag, Merkismaðr and Hirðmaðr those with that rank. Someone named in the panel moves to the part
  * their rank fits, or out of the LS into the member list when it fits none (such as a Mannaforað); the panel keeps
- * their place in the order, their picture and what follows " · " in their title, such as "Leader of Kattegat".
+ * their picture and what follows " · " in their title, such as "Leader of Kattegat". Leadership is in rank order.
  * Someone the panel names but Discord does not find stays as the panel has them.
  */
 export async function withDiscord(unit: string, ls: FylkiLeadership, first: Profile[] = [], fromDiscord = false): Promise<{ ls: Record<keyof FylkiLeadership, Placed[]>; found: Set<string> }> {
@@ -142,6 +142,16 @@ export async function withDiscord(unit: string, ls: FylkiLeadership, first: Prof
       placed[part].push({ name: p.plainName, title: part === 'leaders' ? p.ranks[0]?.name : undefined, id: p.id, picture: p.picture });
       moves.push(`${p.plainName} added to ${part}`);
     }
+  }
+  if (fromDiscord) {
+    // Leadership reads by rank from left to right, highest first; the Fylki's leader (the one whose panel title adds
+    // " · Leader of …") stays first, and people of the same rank keep the panel's order.
+    const order = (m: Placed) => {
+      if (m.title?.includes(' · ')) return -1;
+      const rank = rankNamed(m.title?.split(' · ')[0] ?? '');
+      return rank ? RANKS.indexOf(rank) : RANKS.length;
+    };
+    placed.leaders.sort((a, b) => order(a) - order(b));
   }
   if (everyone.length && found.size + missing.length) console.log(`[discord] ${unit} LS: ${found.size} found on Discord${missing.length ? `, not found: ${missing.join(', ')}` : ''}`);
   if (moves.length) console.log(`[discord] ${unit} LS by Discord ranks: ${moves.join(', ')}`);
