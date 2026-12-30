@@ -18,8 +18,9 @@ export function getStaticPaths() {
 const { fylki: f } = Astro.props as { fylki: Fylki };
 const others = fylki.filter((o) => o.slug !== f.slug);
 const members = await clansmenWith(f.discordRole);
-// Those named in the LS show there with their Discord picture, so the member list leaves them out.
-const { ls, found } = await withDiscord(f.name, f.ls, members ?? []);
+// The LS follows the ranks on Discord (withDiscord), and those in it show there with their Discord picture, so the
+// member list leaves them out.
+const { ls, found } = await withDiscord(f.name, f.ls, members ?? [], true);
 const groups = byTier((members ?? []).filter((m) => !found.has(m.id)));
 ---
 
